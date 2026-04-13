@@ -1,0 +1,318 @@
+import streamlit as st
+import numpy as np
+from PIL import Image
+import tempfile
+import base64
+
+from Crypto.Cipher import AES, PKCS1_OAEP
+from Crypto.PublicKey import RSA
+from Crypto.Random import get_random_bytes
+
+from skimage.metrics import structural_similarity as ssim
+
+
+st.set_page_config(page_title="Secure Steganography", layout="wide")
+
+st.markdown("""
+<style>
+    .stApp {
+        background-color: #ffffff;
+    }
+
+    h1 { font-size: 2.7rem !important; color: #1e1b4b; padding-bottom: 1.5rem; }
+
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+        border-right: 1px solid #e2e8f0;
+    }
+    
+    [data-testid="stSidebarNav"] h2, [data-testid="stSidebar"] h1, [data-testid="stSidebar"] .css-17l244g {
+        font-size: 1.95rem !important;
+        color: #64748b !important;
+        font-weight: 400 !important;
+        text-transform: uppercase;
+    }
+
+    [data-testid="stSidebar"] .stButton>button div p {
+        font-size: 1.2rem !important; 
+        font-weight: 600 !important;
+    }
+    
+    [data-testid="stSidebar"] .stButton>button {
+        background: linear-gradient(135deg, #6366f1, #4f46e5);
+        color: white;
+        border-radius: 12px;
+        padding: 20px 10px !important;
+        margin-bottom: 1.2rem;
+        width: 100%;
+        border: none;
+        box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);
+    }
+
+    .stButton>button div p {
+        font-size: 1.4rem !important;
+        font-weight: 600 !important;
+    }
+
+    .stButton>button {
+        background: linear-gradient(135deg, #8b5cf6, #6366f1);
+        color: white;
+        border-radius: 10px;
+        padding: 20px !important;
+        border: none;
+        width: 100%;
+    }
+            
+    [data-testid="stWidgetLabel"] p {
+        font-size: 1.3rem !important; 
+        font-weight: 400 !important; 
+        color: #334155 !important;
+        line-height: 1.4;
+    }
+    
+    .stButton>button:hover {
+        opacity: 0.9;
+        color: white;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown("<h1 style='text-align:center;'>Secure Data Transfer using Steganography</h1>", unsafe_allow_html=True)
+def pad(data):
+    pad_len = 16 - (len(data) % 16)
+    return data + bytes([pad_len]) * pad_len
+
+def unpad(data):
+    return data[:-data[-1]]
+
+def aes_encrypt(message, key):
+    cipher = AES.new(key, AES.MODE_CBC)
+    ciphertext = cipher.encrypt(pad(message))
+    return cipher.iv + ciphertext
+
+def aes_decrypt(ciphertext, key):
+    iv = ciphertext[:16]
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    return unpad(cipher.decrypt(ciphertext[16:]))
+
+def rsa_generate_keys():
+    key = RSA.generate(2048)
+    return key.export_key(), key.public_key().export_key()
+
+def rsa_encrypt_key(aes_key, public_key):
+    rsa_key = RSA.import_key(public_key)
+    cipher = PKCS1_OAEP.new(rsa_key)
+    return cipher.encrypt(aes_key)
+
+def rsa_decrypt_key(enc_key, private_key):
+    rsa_key = RSA.import_key(private_key)
+    cipher = PKCS1_OAEP.new(rsa_key)
+    return cipher.decrypt(enc_key)
+
+def logistic_map(x, r=3.99, n=10000):
+    seq = np.zeros(n)
+    for i in range(n):
+        x = r * x * (1 - x)
+        seq[i] = x
+    return seq
+
+def embed_payload(cover_img, payload_bits, chaotic_sequence, layers=3):
+    img = np.array(cover_img, dtype=np.uint8)
+    flat = img.flatten()
+    indices = np.argsort(chaotic_sequence)[:len(payload_bits)]
+    for _ in range(layers):
+        for i, bit in zip(indices, payload_bits):
+            flat[i] = (flat[i] & 0xFE) | bit
+    stego = flat.reshape(img.shape)
+    return Image.fromarray(stego)
+
+def extract_payload(stego_img, chaotic_sequence, payload_len, layers=3):
+    img = np.array(stego_img, dtype=np.uint8)
+    flat = img.flatten()
+    indices = np.argsort(chaotic_sequence)[:payload_len]
+
+    bits = []
+    for _ in range(layers):
+        for i in indices:
+            bits.append(flat[i] & 1)
+
+    final_bits = []
+    for i in range(payload_len):
+        chunk = bits[i::payload_len]
+        final_bits.append(1 if sum(chunk) > (layers // 2) else 0)
+
+    return final_bits
+
+def hide_message(cover_img_path, secret_msg, public_key, layers=3):
+    cover = Image.open(cover_img_path).convert("RGB")
+
+    aes_key = get_random_bytes(32)
+    enc_msg = aes_encrypt(secret_msg.encode(), aes_key)
+    enc_aes_key = rsa_encrypt_key(aes_key, public_key)
+
+    payload = base64.b64encode(enc_aes_key + b"||" + enc_msg)
+
+    payload_bits = np.unpackbits(np.frombuffer(payload, dtype=np.uint8))
+
+    chaotic_seq = logistic_map(0.314, n=cover.width * cover.height * 3)
+
+    stego_img = embed_payload(cover, payload_bits, chaotic_seq, layers)
+
+    return stego_img, len(payload_bits)
+
+def extract_message(stego_img_path, private_key, payload_len, layers=3):
+    stego = Image.open(stego_img_path).convert("RGB")
+
+    chaotic_seq = logistic_map(0.314, n=stego.width * stego.height * 3)
+
+    bits = extract_payload(stego, chaotic_seq, payload_len, layers)
+
+    byte_array = np.packbits(np.array(bits, dtype=np.uint8)).tobytes()
+
+    data = base64.b64decode(byte_array)
+
+    enc_aes_key, enc_msg = data.split(b"||", 1)
+
+    aes_key = rsa_decrypt_key(enc_aes_key, private_key)
+
+    return aes_decrypt(enc_msg, aes_key).decode()
+
+def compute_metrics(cover_path, stego_path):
+    cover = np.array(Image.open(cover_path).convert("RGB"), dtype=np.float64)
+    stego = np.array(Image.open(stego_path).convert("RGB"), dtype=np.float64)
+
+    mse = np.mean((cover - stego) ** 2)
+    psnr = float('inf') if mse == 0 else 20 * np.log10(255.0 / np.sqrt(mse))
+    ssim_value = ssim(cover.astype(np.uint8), stego.astype(np.uint8), channel_axis=2, data_range=255)
+
+    return mse, psnr, ssim_value
+
+
+st.sidebar.title("Navigation")
+
+if st.sidebar.button("Sender"):
+    st.session_state.page = "sender"
+
+if st.sidebar.button("Receiver"):
+    st.session_state.page = "receiver"
+
+if "page" not in st.session_state:
+    st.session_state.page = "sender"
+
+
+if st.session_state.page == "sender":
+
+    if "step" not in st.session_state:
+        st.session_state.step = 1
+
+    if st.session_state.step == 1:
+
+        cover = st.file_uploader("Upload Cover Image")
+        secret = st.text_area("Enter Secret Message")
+
+        if cover:
+            img = Image.open(cover)
+            cap = (img.width * img.height * 3)//8
+            used = len(secret.encode())
+
+            st.progress(min(used/cap,1.0))
+            st.write(f"{used}/{cap} bytes used")
+
+            if used > cap:
+                st.error("Message too large for image")
+
+        if st.button("Encrypt & Embed"):
+            img = Image.open(cover)
+
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+            img.save(tmp.name)
+
+            priv, pub = rsa_generate_keys()
+            stego, plen = hide_message(tmp.name, secret, pub)
+
+            stego_path = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+            stego.save(stego_path.name)
+
+            st.session_state.cover = tmp.name
+            st.session_state.stego = stego_path.name
+            st.session_state.key = priv
+            st.session_state.plen = plen
+
+            st.session_state.step = 2
+            st.rerun()
+
+    elif st.session_state.step == 2:
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.image(Image.open(st.session_state.cover), caption="Original Image")
+        with col2:
+            st.image(Image.open(st.session_state.stego), caption="Stego Image")
+
+        mse, psnr, ssim_val = compute_metrics(st.session_state.cover, st.session_state.stego)
+
+        st.markdown(f"""
+            <div style="background-color: #ffffff; padding: 30px; border-radius: 15px; border: 4px solid #1e1b4b; margin: 25px 0;">
+                <h2 style="color: #1e1b4b; margin-top: 0; font-size: 2rem; font-weight: 900; text-decoration: underline;">
+                    ALGORITHMIC PERFORMANCE DATA
+                </h2>
+                <p style="font-size: 2.2rem; font-weight: 900; color: #000000; margin-bottom: 15px; font-family: monospace;">
+                    MSE: <span style="color: #4f46e5;">{mse}</span>
+                </p>
+                <p style="font-size: 2.2rem; font-weight: 900; color: #000000; margin-bottom: 15px; font-family: monospace;">
+                    PSNR: <span style="color: #4f46e5;">{psnr} dB</span>
+                </p>
+                <p style="font-size: 2.2rem; font-weight: 900; color: #000000; margin-bottom: 0; font-family: monospace;">
+                    SSIM: <span style="color: #4f46e5;">{ssim_val}</span>
+                </p>
+            </div>
+        """, unsafe_allow_html=True)
+
+        st.download_button("Download Stego Image", open(st.session_state.stego, "rb"), "stego.png")
+        st.download_button("Download Private Key", st.session_state.key, "private_key.pem")
+
+
+if st.session_state.page == "receiver":
+
+    if "rstep" not in st.session_state:
+        st.session_state.rstep = 1
+
+    if st.session_state.rstep == 1:
+
+        stego_file = st.file_uploader("Upload Stego Image")
+        key_file = st.file_uploader("Upload Private Key")
+
+        if "plen" not in st.session_state:
+            st.warning("Payload length not found. Please run the Sender process first or ensure the session is active.")
+
+        if st.button("Decrypt"):
+            if stego_file and key_file:
+                tmp_img = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+                img_data = Image.open(stego_file)
+                img_data.save(tmp_img.name)
+
+                key_file.seek(0)
+                private_key_data = key_file.read()
+
+                try:
+                    msg = extract_message(tmp_img.name, private_key_data, st.session_state.plen)
+
+                    st.session_state.msg = msg
+                    st.session_state.recv = tmp_img.name
+                    st.session_state.rstep = 2
+                    st.rerun()
+
+                except Exception as e:
+                    st.error(f"Error! Key mismatch or corrupted data. Details: {e}")
+            else:
+                st.error("Please upload both the Stego Image and the Private Key.")
+
+    elif st.session_state.rstep == 2:
+
+        st.image(Image.open(st.session_state.recv), caption="Stego Image")
+        st.success("Message Decrypted Successfully!")
+        st.text_area("Recovered Message", st.session_state.msg, height=200)
+        
+        if st.button("Start Over"):
+            st.session_state.rstep = 1
+            st.rerun()
